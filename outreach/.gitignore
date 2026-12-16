@@ -1,0 +1,7 @@
+/target/
+/local/
+.env*
+*.sqlite3*
+*.json
+!examples/contacts.json
+.DS_Store

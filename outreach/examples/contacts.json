@@ -1,0 +1,11 @@
+[
+  {
+    "channel": "email",
+    "to": "rae@example.org",
+    "subject": "A print version of the river trail map",
+    "name": "Rae",
+    "detail": "I used your river trail map on Sunday. The note about the closed footbridge saved me a long detour.",
+    "ask": "I design print maps. Would you like me to send a one-page layout for the trailhead?",
+    "sender": "Jo"
+  }
+]
