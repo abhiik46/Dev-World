@@ -116,3 +116,63 @@ fn rejects_duplicate_addresses_and_zero_limits() {
     fs::write(path, json!([first, draft]).to_string()).unwrap();
     assert!(!run(home, &["send", "drafts.json"]).status.success());
 }
+
+#[test]
+fn schedules_are_explicit_and_preserve_reply_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let path = dir.path().join("drafts.json");
+    let mut drafts =
+        json!([{"channel":"email","to":"jo@example.org","subject":"Maps","body":"Hi"}]);
+    fs::write(&path, drafts.to_string()).unwrap();
+    let preview = |date| run(dir.path(), &["send", "drafts.json", "--at", date]);
+    assert!(preview("2099-05-01T09:00:00+05:30").status.success());
+    assert!(!preview("2099-05-01T09:00:00").status.success());
+    assert!(!preview("2000-05-01T09:00:00Z").status.success());
+    drafts[0] = json!({"channel":"instagram","to":"123","body":"Yes","last_inbound_unix":now});
+    fs::write(path, drafts.to_string()).unwrap();
+    assert!(!preview("2099-05-01T09:00:00Z").status.success());
+}
+
+#[test]
+fn edited_copy_cannot_rewrite_the_terminal_or_forge_reply_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drafts.json");
+    let mut drafts =
+        json!([{"channel":"email","to":"jo@example.org","subject":"Maps","body":"Hello"}]);
+    for bad in ["Hello\rOverwrite", "Hide\u{1b}[2J", "\u{202e}reversed"] {
+        drafts[0]["body"] = json!(bad);
+        fs::write(&path, drafts.to_string()).unwrap();
+        assert!(!run(dir.path(), &["send", "drafts.json"]).status.success());
+    }
+    drafts[0]["body"] = json!("Allowed\r\ntext");
+    drafts[0]["reply_id"] = json!("<fake@example.org>");
+    fs::write(path, drafts.to_string()).unwrap();
+    assert!(!run(dir.path(), &["send", "drafts.json"]).status.success());
+}
+
+#[test]
+fn platform_adapter_returns_only_one_machine_readable_decision() {
+    use std::{io::Write, process::Stdio};
+    let mut process = Command::new(env!("CARGO_BIN_EXE_outreach"))
+        .env_clear()
+        .args(["answer", "--rules", "examples/support.json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"when do you open?")
+        .unwrap();
+    let output = process.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let decision: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(decision["action"], "reply");
+    assert!(decision["text"].as_str().unwrap().contains("Monday"));
+}

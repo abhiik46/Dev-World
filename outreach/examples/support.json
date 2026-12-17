@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "phrases": ["opening hours", "when do you open", "what time do you close"],
+      "reply": "We're open Monday through Friday, 9 am to 5 pm Pacific time."
+    },
+    {
+      "phrases": ["where are you located", "where is your office"],
+      "reply": "We're a remote team. We handle support here by message."
+    }
+  ],
+  "policy": "Our remote team answers messages Monday through Friday, 9 am to 5 pm Pacific time. We have no public office. Route all account and payment questions to a person."
+}

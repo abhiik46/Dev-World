@@ -1,116 +1,156 @@
 # Outreach
 
-A local Rust command-line tool for sending personal email through Gmail or another implicit-TLS SMTP service, and replying to Instagram conversations. It runs a batch and exits. There is no background service, browser automation or local language model.
+A local Rust CLI for first-contact email and support replies. Write your own copy, match incoming questions against your FAQ, or opt into GPT or Claude. The bot never runs in the background unless you arrange that yourself.
 
-**Start with a preview.** The default writer uses your own words. You can also write the entire draft yourself or ask GPT or Claude to edit it. Only `send --confirm` delivers messages.
+| Task | Command | Network use |
+| --- | --- | --- |
+| Create editable outreach | `draft` | Offline by default |
+| Review or deliver a file | `send` | Only with `--confirm` |
+| Check SMTP authentication | `check-smtp` | TLS, login and NOOP. No message |
+| Fetch Instagram contact details | `inbox` | One API request |
+| Answer support questions | `reply mail`, `reply instagram`, `reply both` | Reads inboxes. Sends only with `--confirm` |
+| Connect another app | `answer` | Local stdin and JSON stdout by default |
+| Review delivery history | `status` | Local SQLite |
 
-## Try it on a Mac
+## Install on Linux, macOS or FreeBSD
 
-Install the [stable Rust toolchain](https://rustup.rs/) and Apple's Command Line Tools (`xcode-select --install`) if needed. If a native dependency asks for CMake, install it with `brew install cmake`.
+Use [current stable Rust](https://rustup.rs/) (1.89 or newer), Git and a C compiler. SQLite and the TLS backend compile with the program. On Debian or Ubuntu install `build-essential` and `cmake`. On macOS use `xcode-select --install` and install CMake if requested. On FreeBSD use the base compiler and install `cmake` and `gmake` if needed.
 
 ```sh
 git clone https://github.com/abhiik46/Dev-World.git
 cd Dev-World/outreach
-cargo install --path . --locked
-
+cargo install --locked --path .
 umask 077
 mkdir -p local
 cp examples/contacts.json local/contacts.json
-outreach draft local/contacts.json --out local/preview.json
-outreach send local/preview.json
+cp examples/support.json local/support.json
 ```
 
-The installation downloads dependencies and compiles once. These two example commands run offline. If your shell can't find `outreach`, open a new terminal or run `source "$HOME/.cargo/env"`.
+For an existing checkout, update it with `git pull --ff-only`, then reinstall from `outreach/`. Use a current Rust toolchain and put `$HOME/.cargo/bin` on your PATH. The example contacts and FAQ are fictional. Replace them before going live.
 
-### Write the message
+### Run offline first
 
-Edit `local/contacts.json`. Each entry in the array describes one recipient. Replace the fictional example with something you know is true. For your first live test, use an address you control.
+```sh
+outreach draft local/contacts.json --out local/preview.json
+outreach send local/preview.json
+printf '%s\n' 'When do you open?' | outreach answer --rules local/support.json
+outreach status
+```
 
-| Field | What to enter |
-| --- | --- |
-| `channel` | `email` or `instagram` |
-| `to` | One bare email address or a numeric Instagram-scoped sender ID as a JSON string |
-| `name` | The name to use after “Hi” |
-| `detail` | A complete sentence explaining the specific reason you're writing |
-| `ask` | One concrete question or next step |
-| `subject`, `sender` | Required for email. The sender is the signature. Use `\n` for extra lines |
-| `last_inbound_unix` | Required only for Instagram. Actual time of the incoming message in Unix seconds |
+The preview shows the recipient, subject, body and any reason to skip. It does not test credentials or reserve a delivery slot. Files hold at most 100 distinct recipients and 1 MiB. The bot creates new private files and refuses to overwrite your edits.
+
+## Set up mail
+
+Use your provider's servers. For Apple Mail, use the settings for the account inside the app. The desktop client can stay closed. These are common settings for [Gmail](https://support.google.com/accounts/answer/185833) and [iCloud Mail](https://support.apple.com/en-us/102525).
+
+| Variable | Gmail | iCloud Mail |
+| --- | --- | --- |
+| `SMTP_FROM` | Full Gmail address | Full iCloud address |
+| `SMTP_HOST` | `smtp.gmail.com` (default) | `smtp.mail.me.com` |
+| `SMTP_TLS` | `implicit` (default) | `starttls` |
+| `SMTP_PORT` | 465 | 587 |
+| `SMTP_USERNAME` | Full address (defaults to From) | Full address |
+| `IMAP_HOST` | `imap.gmail.com` (default) | `imap.mail.me.com` |
+| `IMAP_USERNAME` | Full address (defaults to From) | Usually the part before @, or full address |
+| `IMAP_PORT` | 993 | 993 |
+
+For other servers, use the hostnames and ports your provider specifies. Both SMTP modes require verified TLS before authentication. IMAP uses implicit TLS. Only support replies need IMAP. Use one dedicated support mailbox per local user profile.
+
+Use a provider-issued app password if supported. Gmail requires two-step verification for app passwords. Apple provides [app-specific passwords](https://support.apple.com/en-us/102654). This Bash or zsh example avoids saving the secret in shell history.
+
+```sh
+export SMTP_FROM='your-address@gmail.com'
+printf 'App password: '
+read -rs SMTP_PASSWORD
+printf '\n'
+export SMTP_PASSWORD
+outreach check-smtp
+```
+
+Set `IMAP_PASSWORD` separately. If both servers are trusted and share the same credentials, use `export IMAP_PASSWORD="$SMTP_PASSWORD"`. Each service also supports a raw XOAUTH2 access token via `SMTP_OAUTH2_TOKEN` or `IMAP_OAUTH2_TOKEN`. Supply exactly one password or token per service. Refresh expired tokens externally. Credentials come from the environment. No .env file is loaded. Unset secrets when done.
+
+## First-contact email
+
+Use [contacts.json](examples/contacts.json) as the input format. Write the `detail` as a genuine observation and the `ask` as one concrete next step. Supply a single bare address in `to` (Punycode for international domains), the recipient's `name`, a `subject` and a `sender` signature. Use `\n` inside the signature for extra lines. Start by addressing a test to yourself.
 
 ```sh
 outreach draft local/contacts.json --out local/review.json
 outreach send local/review.json
 ```
 
-Read and edit `local/review.json` before delivery. The bot sends the saved subject and body as written. A draft file is a JSON array with `channel`, `to`, `body` and either `subject` for email or `last_inbound_unix` for Instagram. You can write this file directly. Drafting never overwrites an existing file. Each input is limited to 1 MiB and 100 distinct recipients.
+Edit the saved JSON before sending. You can also write a JSON array of drafts directly using `channel`, `to`, `subject` and `body`. Review required sender details, business address, consent and opt-out wording for the recipient's jurisdiction and your provider's terms. There is no guarantee of inbox placement.
 
-### Send email
-
-Gmail defaults to `smtp.gmail.com` on port 465. Enable two-step verification and create a [Google app password](https://support.google.com/accounts/answer/185833) if your account allows it. Use the 16 characters without spaces. Accounts restricted to OAuth need a different SMTP provider or an additional authentication adapter.
-
-In macOS Terminal (zsh), read the app password without saving it in shell history.
-
-```sh
-export SMTP_FROM='your-address@gmail.com'
-read -rs 'SMTP_PASSWORD?App password: ' && export SMTP_PASSWORD
-echo
-```
-
-For another provider, set `SMTP_HOST`, `SMTP_PORT` and, if different from the From address, `SMTP_USERNAME`. Use implicit TLS. STARTTLS on port 587 is unsupported. Credentials come from environment variables. The program does not read .env files.
-
-**The next command sends the reviewed file.** Check the recipient and any required business identification, postal address and opt-out wording first. Follow applicable rules and your provider's terms. Delivery to the inbox is never guaranteed.
+**The following command sends the reviewed file.**
 
 ```sh
 outreach send local/review.json --confirm
-unset SMTP_PASSWORD
 ```
 
-### Reply on Instagram
+For a scheduled start, add `--at '2030-05-10T09:00:00+05:30'` with your own future time and UTC offset. Preview with the same option first. The confirmed process keeps the selected drafts in memory and sleeps. Leave it running and keep the machine awake. Ctrl-C cancels remaining work. Recheck the ledger before restarting a cancelled batch.
 
-[Meta requires the user to message your professional account first](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/messaging-api/). A handle or follower list cannot start a conversation. Outreach uses the standard 24-hour window, even where an extended window could apply. It checks the timestamp before delivery and after waiting.
+## Instagram setup
 
-Configure a Meta app with Instagram Login, a professional account, and `instagram_business_basic` and `instagram_business_manage_messages` permissions. Supply `IG_ACCOUNT_ID`, `IG_API_VERSION` (a supported version such as `v27.0`) and an `IG_ACCESS_TOKEN` for that account. Obtain and refresh your token through Meta. Keep it in a password manager or read it as above.
+[Meta requires an incoming message first](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/messaging-api/). The bot only replies to professional account conversations within the standard 24-hour window. It cannot initiate private DMs from a handle or follower list.
+
+Set up Instagram Login with `instagram_business_basic` and `instagram_business_manage_messages`. Export `IG_ACCOUNT_ID` (your professional account's numeric ID), `IG_API_VERSION` (a supported Graph version such as `v27.0`) and `IG_ACCESS_TOKEN` (that account's user token). Obtain and renew access through Meta.
+
+For manual review, run `outreach inbox --out local/incoming.json`. This requests only sender and time metadata from up to ten recent [conversations](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/conversations-api/). Fill in `name`, `detail` and `ask`. Draft and preview like email. Keep the scoped recipient ID and the real incoming timestamp in Unix seconds. Omit the email subject. Text must fit in 1,000 UTF-8 bytes.
+
+## Contextual support replies
+
+Edit [support.json](examples/support.json) in your private copy. Each rule holds alternative phrases for one intent and the exact reply to send. Matching ignores case and punctuation and respects word boundaries. Include any applicable automation disclosures. Questions matching multiple rules, human requests and some sensitive topics stay in the original inbox for review.
 
 ```sh
-umask 077
-outreach inbox > local/incoming.json
+outreach reply mail --rules local/support.json
+outreach reply instagram --rules local/support.json
 ```
 
-This queries [conversations](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/conversations-api/) once. It looks at the latest message in up to ten conversations and emits contact entries for recent inbound messages. It requests sender details and timestamps only. Use a new filename each time because shell redirection replaces the file. If the array is empty there is nothing to reply to in that page.
-
-Keep just the entries you intend to answer. Check the conversation in Instagram, fill in `name`, `detail` and `ask`, then draft and preview as above. You can also use the scoped sender ID and timestamp from an existing messaging webhook. Meta enforces eligibility. The local time check relies on the supplied data. Include automation disclosures where required. Replies must fit in 1,000 UTF-8 bytes.
-
-### Optional AI editing
-
-| Writer | Environment variables | API |
-| --- | --- | --- |
-| `template` (default) | None | Offline |
-| `openai` | `OPENAI_API_KEY`, `OPENAI_MODEL` | [Responses](https://platform.openai.com/docs/api-reference/responses) |
-| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | [Messages](https://docs.anthropic.com/en/api/messages) |
-
-Set the model to a text model ID available to your account. Each contact makes one paid API request with the writing instructions, channel, detail and ask. Keep sensitive information out of those two text fields. The address, greeting, subject, signature and email opt-out stay local. Review edits for accuracy.
+These commands read actual messages. Review the proposed answers and ensure the inbox only contains conversations you want handled. A live run reads the inbox again. **The following command enables automatic delivery and records recognized opt-outs.** Replace `both` with one channel if needed.
 
 ```sh
-outreach draft local/contacts.json --writer openai --out local/gpt.json
-outreach draft local/contacts.json --writer claude --out local/claude.json
+outreach reply both --rules local/support.json --confirm --poll-secs 300
 ```
 
-## Pacing, opt-outs and recovery
+Without `--poll-secs` the bot checks once and exits. Polling sleeps at least 60 seconds between passes, retains only the last page of event identifiers in memory and stops on error. Stop with Ctrl-C. Restart after changing rules or credentials.
 
-- The default is one attempt every **60 seconds** and **30 attempts per rolling 24 hours**, shared across channels. Adjust per run with `--interval-secs` and `--daily-limit` on `send`. Use consistent limits across runs. Writer calls are separate from delivery limits.
-- The sender handles one message at a time and sleeps between attempts. It exits at the daily cap or on the first error. Rerun the same reviewed file later. An accepted email address is skipped permanently, even if the wording changes. A new incoming Instagram message allows a new reply.
-- Monitor replies yourself. Record opt-outs promptly with `outreach suppress email rae@example.org` or `outreach suppress instagram 123456`. Matching ignores email case. Aliases and different channels must be suppressed separately. A reservation already in progress cannot be recalled.
-- A crash, timeout or rejection leaves an attempt **pending**. Preview the file to see its number. Check the provider's sent folder or logs and stop any active sender before releasing it. Only if you verified the message was never sent, run e.g. `outreach release 7 --verified-unsent`. This enables a future attempt and preserves the rate count. Leave ambiguous attempts pending.
-- SQLite stores recipient hashes, attempt status, timestamps and opt-outs under `~/Library/Application Support/outreach/ledger.sqlite3` on macOS or `~/.local/share/outreach/ledger.sqlite3` on Linux. Protect this file. Deleting it loses those safeguards. Other machines have independent histories. Contact and draft files contain plaintext. Keep them in the ignored `local/` directory.
+- **Email** checks up to ten recent unread, undeleted messages no larger than 256 KiB using read-only IMAP. It leaves read flags alone. It requires a valid Message-ID, a single sender and up to 8 KiB of readable plain text. It skips common bounces, mailing lists, auto-replies and mismatched Reply-To addresses. Replies carry In-Reply-To and Auto-Submitted headers. It trims common quoted replies. Inbox filtering cannot authenticate every sender.
+- **Instagram** checks the latest incoming text in each of ten recent conversations and skips messages you sent and non-text content. A newer incoming timestamp permits another answer. Messages arriving in the same second share a slot.
+- **Coverage** is limited to the current page. Review older, unsupported and held mail manually, and mark handled messages read in your normal client. Use a dedicated, filtered support inbox. Do not rely on the bot for sensitive account, payment or safety decisions.
 
-## Customize and check
+### Optional GPT or Claude
 
-Edit the template and provider prompts in [writer.rs](src/writer.rs). The CLI and data types live in [main.rs](src/main.rs), file checks in [batch.rs](src/batch.rs), and pacing and suppression in [ledger.rs](src/ledger.rs). To add a channel, extend `Channel`, validation, recipient hashing and `Delivery` in [delivery.rs](src/delivery.rs). [instagram.rs](src/instagram.rs) shows a separate transport using the shared HTTPS helpers in [api.rs](src/api.rs).
+Use `--writer openai` with `OPENAI_API_KEY` and `OPENAI_MODEL`, or `--writer claude` with `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL`. Choose a text model your account supports via [Responses](https://platform.openai.com/docs/api-reference/responses) or [Messages](https://docs.anthropic.com/en/api/messages).
+
+For `draft`, the provider receives the channel, detail and ask. For `reply` and `answer`, unmatched questions can go to the model along with your public `policy`. Incoming text itself may contain private data. Only enable this with permission to share that content. AI requests may cost money even in preview. The model must cite an excerpt from the policy internally. Unsupported responses are held. These checks cannot guarantee factual accuracy. Test on sample questions before enabling automatic delivery.
+
+### Other platforms
+
+Call `outreach answer --rules local/support.json` from an approved platform integration. Pass one UTF-8 message of at most 8 KiB on stdin, never through shell interpolation. Read one JSON object from stdout.
+
+| Decision | Integration behavior |
+| --- | --- |
+| `{"action":"reply","text":"…"}` | Send the text to the originating conversation |
+| `{"action":"hold"}` | Leave for a person |
+| `{"action":"opt_out"}` | Record the opt-out and stop |
+| Nonzero exit | Stop without sending |
+
+The calling app handles authentication, permissions, delivery, rate limits and duplicate protection. This interface needs no listening port. It does not grant access to other services.
+
+## Rate limits and recovery
+
+- By default the two built-in channels share **60 seconds between attempts** and **30 attempts per rolling 24 hours**. Set `--interval-secs` and `--daily-limit` consistently across runs. Writer calls are separate. After a limit or delivery error, rerun the same file when appropriate. Accepted introductions do not repeat. Replies are tracked separately.
+- Review `outreach status` for recent attempts, opt-outs and unresolved IDs. After an interruption, check the provider's sent folder or logs. If the provider accepted attempt 7, run `outreach confirm-sent 7`. Only for verified non-delivery use `outreach release 7 --verified-unsent`. Both preserve the rate count. Leave uncertain attempts pending.
+- Explicit phrases such as “stop”, “unsubscribe” and “no thanks” trigger suppression during confirmed support runs. Monitor other replies yourself. Use `outreach suppress email rae@example.org` or `outreach suppress instagram 123456`. Aliases and channels are independent. Already submitted messages cannot be recalled.
+- Keep the SQLite file private. It stores recipient and event hashes, timestamps, status and opt-outs in `~/Library/Application Support/outreach/` on macOS or `~/.local/share/outreach/` on Linux and FreeBSD. Deleting it loses those protections. State is local to one user and machine. Contact and draft files are plaintext. Keep them in the ignored `local/` folder.
+
+## Modify and test
+
+Start with [writer.rs](src/writer.rs) for outreach copy, [reply.rs](src/reply.rs) for support routing and [response.rs](src/response.rs) for the optional AI fallback. The transports live in [delivery.rs](src/delivery.rs), [mailbox.rs](src/mailbox.rs) and [instagram.rs](src/instagram.rs). Keep delivery reservations and opt-outs in [ledger.rs](src/ledger.rs). The [manifest](Cargo.toml) pins the IMAP client's prerelease version. Recheck provider behavior when updating it.
 
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo install --path . --locked --force
 ```
 
-Tests use temporary local data and simulated provider responses. To check actual resource use on your Mac, run `/usr/bin/time -l outreach send local/review.json` for a preview and check the Energy tab in Activity Monitor during a batch.
+The suite uses temporary data, in-memory IMAP transcripts and simulated HTTP responses. On macOS, measure preview memory with `/usr/bin/time -l outreach send local/review.json` and check Activity Monitor's Energy tab during a batch.

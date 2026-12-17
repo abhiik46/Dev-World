@@ -4,4 +4,5 @@
 *.sqlite3*
 *.json
 !examples/contacts.json
+!examples/support.json
 .DS_Store

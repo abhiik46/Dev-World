@@ -1,4 +1,4 @@
-//! Instagram Login for professional accounts. Fetch metadata only, on demand.
+//! Instagram Login for professional accounts. Fetch message text only for the reply command.
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -68,20 +68,41 @@ impl Instagram {
         Ok(())
     }
 
-    pub fn inbox(&self) -> Result<()> {
-        let page: Page<Conversation> = api::read(
+    fn conversations(&self, fields: &str) -> Result<Page<Conversation>> {
+        api::read(
             "Instagram",
             self.client
                 .get(format!("{}/conversations", self.endpoint))
                 .header("Authorization", format!("Bearer {}", self.token))
                 .query("platform", "instagram")
                 .query("limit", "10")
-                .query("fields", "messages.limit(1){from,created_time}")
+                .query("fields", fields)
                 .call(),
-        )?;
-        let contacts = recent_contacts(page, &self.account, now_ms()?)?;
-        println!("{}", serde_json::to_string_pretty(&contacts)?);
-        Ok(())
+        )
+    }
+
+    pub fn inbox(&self) -> Result<Vec<Value>> {
+        let page = self.conversations("messages.limit(1){from,created_time}")?;
+        recent_contacts(page, &self.account, now_ms()?)
+    }
+
+    pub fn incoming(&self) -> Result<Vec<crate::reply::Event>> {
+        // Fetch text only for contextual replies. Never send attachment URLs to a model.
+        let page = self.conversations("messages.limit(1){from,created_time,message,id}")?;
+        let mut events = Vec::new();
+        for message in incoming_messages(page, &self.account, now_ms()?)? {
+            if let (Some(text), Some(id)) = (message.message, message.id) {
+                events.push(crate::reply::Event {
+                    channel: Channel::Instagram,
+                    to: message.from.id,
+                    subject: String::new(),
+                    message: text,
+                    id,
+                    last_inbound_unix: Some(timestamp(&message.created_time)?),
+                });
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -99,6 +120,8 @@ struct Conversation {
 struct Message {
     from: Sender,
     created_time: String,
+    id: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -116,14 +139,16 @@ fn timestamp(value: &str) -> Result<u64> {
     let format = format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second][offset_hour sign:mandatory][offset_minute]"
     );
-    let date = OffsetDateTime::parse(value, format).context("invalid Instagram timestamp")?;
+    let date = OffsetDateTime::parse(value, format)
+        .or_else(|_| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339))
+        .context("invalid Instagram timestamp")?;
     Ok(date.unix_timestamp().try_into()?)
 }
 
-fn recent_contacts(page: Page<Conversation>, account: &str, now: i64) -> Result<Vec<Value>> {
-    let mut contacts = Vec::new();
+fn incoming_messages(page: Page<Conversation>, account: &str, now: i64) -> Result<Vec<Message>> {
+    let mut messages = Vec::new();
     for thread in page.data {
-        let Some(message) = thread.messages.data.first() else {
+        let Some(message) = thread.messages.data.into_iter().next() else {
             continue;
         };
         if message.from.id == account || !valid_id(&message.from.id) {
@@ -131,13 +156,23 @@ fn recent_contacts(page: Page<Conversation>, account: &str, now: i64) -> Result<
         }
         let last = timestamp(&message.created_time)?;
         if batch::check_window(Channel::Instagram, Some(last), now).is_ok() {
-            contacts.push(json!({
-                "channel": "instagram", "to": message.from.id, "name": message.from.username,
-                "last_inbound_unix": last, "detail": "", "ask": ""
-            }));
+            messages.push(message);
         }
     }
-    Ok(contacts)
+    Ok(messages)
+}
+
+fn recent_contacts(page: Page<Conversation>, account: &str, now: i64) -> Result<Vec<Value>> {
+    incoming_messages(page, account, now)?
+        .into_iter()
+        .map(|message| {
+            let last = timestamp(&message.created_time)?;
+            Ok(json!({
+                "channel": "instagram", "to": message.from.id, "name": message.from.username,
+                "last_inbound_unix": last, "detail": "", "ask": ""
+            }))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -162,6 +197,35 @@ mod tests {
         assert!(instagram_endpoint("v23.0", "12").is_ok());
         assert!(instagram_endpoint("v23.0/other", "12").is_err());
         assert!(instagram_endpoint("v23.0", "../12").is_err());
+    }
+
+    #[test]
+    fn contextual_replies_fetch_only_recent_incoming_text() {
+        let client = ureq::Agent::config_builder()
+            .middleware(|req: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext| {
+                assert_eq!(req.method(), "GET");
+                assert_eq!(req.uri().path(), "/v27.0/123/conversations");
+                assert!(req.uri().query().unwrap().contains("created_time"));
+                let stamp = (now_ms().unwrap() / 1000 - 60).to_string();
+                let data = json!({"data":[
+                    {"messages":{"data":[{"id":"a","from":{"id":"123"},"message":"sent","created_time":stamp}]}},
+                    {"messages":{"data":[{"id":"b","from":{"id":"456"},"message":"Hours?","created_time":stamp}]}},
+                    {"messages":{"data":[{"id":"c","from":{"id":"789"},"created_time":stamp}]}}
+                ]});
+                Ok(ureq::http::Response::new(ureq::Body::builder().data(data.to_string())))
+            }).build().into();
+        let ig = Instagram {
+            endpoint: instagram_endpoint("v27.0", "123").unwrap(),
+            account: "123".into(),
+            token: "test".into(),
+            client,
+        };
+        let events = ig.incoming().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (&events[0].to[..], &events[0].message[..]),
+            ("456", "Hours?")
+        );
     }
 
     #[test]
@@ -200,6 +264,7 @@ mod tests {
                 .into(),
         };
         let mut draft = Draft {
+            reply_id: None,
             channel: Channel::Instagram,
             to: "456".into(),
             subject: String::new(),

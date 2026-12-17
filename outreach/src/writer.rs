@@ -1,6 +1,4 @@
-use std::cell::LazyCell;
-
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use ureq::Agent;
 
@@ -23,18 +21,67 @@ jargon, invented familiarity, and urgency. For Instagram write a brief reply.
 Return only the plain text between the greeting and sign-off. Omit both, and omit any subject.";
 
 pub fn compose(writer: Writer, contacts: Vec<Contact>) -> Result<Vec<Draft>> {
-    // Reuse one connection for a batch. Offline drafts never initialize an HTTP client.
-    let agent = LazyCell::new(|| api::client(60));
+    // Check every row before the first paid request.
+    if !matches!(writer, Writer::Template) {
+        check_budget(&contacts)?;
+    }
 
+    // Load credentials once per batch. Template mode never initializes an HTTP client.
+    match writer {
+        Writer::Template => render(contacts, |contact| {
+            Ok(format!(
+                "{}\n\n{}",
+                contact.detail.trim(),
+                contact.ask.trim()
+            ))
+        }),
+        Writer::Openai => {
+            let model = Model::from_env("OPENAI")?;
+            render(contacts, |contact| openai(&model, contact))
+        }
+        Writer::Claude => {
+            let model = Model::from_env("ANTHROPIC")?;
+            render(contacts, |contact| claude(&model, contact))
+        }
+    }
+}
+
+fn check_budget(contacts: &[Contact]) -> Result<()> {
+    for (index, contact) in contacts.iter().enumerate() {
+        ensure!(
+            contact.detail.len() + contact.ask.len() <= 8 * 1024,
+            "contact {} exceeds the 8 KiB AI input limit for detail and ask",
+            index + 1
+        );
+    }
+    Ok(())
+}
+
+struct Model {
+    agent: Agent,
+    key: String,
+    name: String,
+}
+
+impl Model {
+    fn from_env(provider: &str) -> Result<Self> {
+        Ok(Self {
+            key: setting(&format!("{provider}_API_KEY"), None)?,
+            name: setting(&format!("{provider}_MODEL"), None)?,
+            agent: api::client(60),
+        })
+    }
+}
+
+fn render(
+    contacts: Vec<Contact>,
+    write_note: impl Fn(&Contact) -> Result<String>,
+) -> Result<Vec<Draft>> {
     contacts
         .into_iter()
-        .map(|contact| {
-            let note = match writer {
-                Writer::Template => format!("{}\n\n{}", contact.detail.trim(), contact.ask.trim()),
-                Writer::Openai => openai(&agent, &contact)?,
-                Writer::Claude => claude(&agent, &contact)?,
-            };
-
+        .enumerate()
+        .map(|(index, contact)| {
+            let note = write_note(&contact).with_context(|| format!("contact {}", index + 1))?;
             // Keep the identity, subject and opt-out under local control.
             let name = contact.name.trim();
             let sender = contact.sender.trim();
@@ -45,6 +92,7 @@ pub fn compose(writer: Writer, contacts: Vec<Contact>) -> Result<Vec<Draft>> {
                 Channel::Instagram => format!("Hi {name}, {note}"),
             };
             Ok(Draft {
+                reply_id: None,
                 channel: contact.channel,
                 to: contact.to,
                 last_inbound_unix: contact.last_inbound_unix,
@@ -60,15 +108,15 @@ fn input(contact: &Contact) -> String {
     json!({"channel": contact.channel, "detail": contact.detail, "ask": contact.ask}).to_string()
 }
 
-fn openai(agent: &Agent, contact: &Contact) -> Result<String> {
-    let key = setting("OPENAI_API_KEY", None)?;
+fn openai(model: &Model, contact: &Contact) -> Result<String> {
     let response = api::read(
         "OpenAI",
-        agent
+        model
+            .agent
             .post("https://api.openai.com/v1/responses")
-            .header("Authorization", format!("Bearer {key}"))
+            .header("Authorization", format!("Bearer {}", model.key))
             .send_json(json!({
-                "model": setting("OPENAI_MODEL", None)?,
+                "model": model.name,
                 "instructions": INSTRUCTIONS,
                 "input": input(contact),
                 "store": false,
@@ -78,15 +126,16 @@ fn openai(agent: &Agent, contact: &Contact) -> Result<String> {
     openai_text(&response)
 }
 
-fn claude(agent: &Agent, contact: &Contact) -> Result<String> {
+fn claude(model: &Model, contact: &Contact) -> Result<String> {
     let response = api::read(
         "Claude",
-        agent
+        model
+            .agent
             .post("https://api.anthropic.com/v1/messages")
-            .header("x-api-key", setting("ANTHROPIC_API_KEY", None)?)
+            .header("x-api-key", &model.key)
             .header("anthropic-version", "2023-06-01")
             .send_json(json!({
-                "model": setting("ANTHROPIC_MODEL", None)?,
+                "model": model.name,
                 "system": INSTRUCTIONS,
                 "messages": [{"role": "user", "content": input(contact)}],
                 "max_tokens": 512
@@ -95,39 +144,59 @@ fn claude(agent: &Agent, contact: &Contact) -> Result<String> {
     claude_text(&response)
 }
 
-fn openai_text(response: &Value) -> Result<String> {
+pub(crate) fn openai_text(response: &Value) -> Result<String> {
     ensure!(
-        response["status"] == "completed",
-        "OpenAI did not finish the draft"
+        response["status"] == "completed"
+            && response["error"].is_null()
+            && response["incomplete_details"].is_null(),
+        "OpenAI did not finish the draft. Check the model and token budget"
     );
     // Reasoning items can precede the final message in the Responses API.
     let message = response["output"]
         .as_array()
         .and_then(|items| items.iter().rev().find(|item| item["type"] == "message"))
         .context("OpenAI returned no message")?;
+    ensure!(
+        message["status"] == "completed" && message["phase"] != "commentary",
+        "OpenAI returned a partial message"
+    );
     text_blocks(&message["content"], "output_text")
 }
 
-fn claude_text(response: &Value) -> Result<String> {
-    ensure!(
-        response["stop_reason"] == "end_turn",
-        "Claude did not finish the draft"
-    );
-    text_blocks(&response["content"], "text")
+pub(crate) fn claude_text(response: &Value) -> Result<String> {
+    match response["stop_reason"].as_str() {
+        Some("end_turn") => text_blocks(&response["content"], "text"),
+        Some("refusal") => bail!("Claude declined the draft"),
+        Some("max_tokens") => bail!("Claude reached the output token limit"),
+        _ => bail!("Claude did not finish the draft"),
+    }
 }
 
 fn text_blocks(content: &Value, kind: &str) -> Result<String> {
-    let text = content
-        .as_array()
-        .context("Missing writer content")?
-        .iter()
-        .filter(|block| block["type"] == kind)
-        .filter_map(|block| block["text"].as_str())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Never turn a refusal, tool call or malformed block into a partial draft.
+    let mut parts = Vec::new();
+    for block in content.as_array().context("Missing writer content")? {
+        match block["type"].as_str() {
+            Some("thinking" | "redacted_thinking") if kind == "text" => continue,
+            Some("refusal") => bail!("Writer declined the draft"),
+            Some(t) if t == kind => {
+                let text = block["text"]
+                    .as_str()
+                    .context("Missing writer text")?
+                    .trim();
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            _ => bail!("Unexpected writer content"),
+        }
+    }
+    let text = parts.join("\n");
     ensure!(!text.is_empty(), "Writer returned no usable text");
+    ensure!(
+        text.len() <= 4 * 1024,
+        "Writer exceeded the 4 KiB note limit"
+    );
     Ok(text)
 }
 
@@ -185,9 +254,12 @@ mod tests {
     fn openai_skips_reasoning_and_rejects_truncated_drafts() {
         let mut response = json!({"status":"completed","output":[
             {"type":"reasoning"},
-            {"type":"message","content":[{"type":"output_text","text":" Hello "}]}
+            {"type":"message","status":"completed","content":[{"type":"output_text","text":" Hello "}]}
         ]});
         assert_eq!(openai_text(&response).unwrap(), "Hello");
+        response["output"][1]["status"] = json!("incomplete");
+        assert!(openai_text(&response).is_err());
+        response["output"][1]["status"] = json!("completed");
         response["status"] = json!("incomplete");
         assert!(openai_text(&response).is_err());
     }
@@ -204,5 +276,80 @@ mod tests {
         response["content"][1]["text"] = json!("Partial");
         response["stop_reason"] = json!("max_tokens");
         assert!(claude_text(&response).is_err());
+    }
+
+    #[test]
+    fn provider_requests_use_correct_auth_and_only_contact_copy() {
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::MiddlewareNext,
+        };
+
+        // Intercept before DNS or network access. No real credentials are needed.
+        fn intercept(
+            req: Request<SendBody>,
+            _: MiddlewareNext,
+        ) -> Result<Response<Body>, ureq::Error> {
+            let (head, body) = req.into_parts();
+            assert_eq!(head.method, "POST");
+            let request: Value = serde_json::from_reader(body.into_reader()).unwrap();
+            assert_eq!(request["model"], "test-model");
+            let response = match head.uri.to_string().as_str() {
+                "https://api.openai.com/v1/responses" => {
+                    assert_eq!(head.headers["Authorization"], "Bearer test-key");
+                    assert_eq!(request["store"], false);
+                    assert_eq!(request["input"], input(&example()));
+                    assert_eq!(request["instructions"], INSTRUCTIONS);
+                    json!({"status":"completed", "output":[
+                        {"type":"message","role":"assistant","status":"completed",
+                         "content":[{"type":"output_text","text":"Updated menu"}]}
+                    ]})
+                }
+                "https://api.anthropic.com/v1/messages" => {
+                    assert_eq!(head.headers["x-api-key"], "test-key");
+                    assert_eq!(head.headers["anthropic-version"], "2023-06-01");
+                    assert_eq!(
+                        request["messages"],
+                        json!([{"role":"user","content":input(&example())}])
+                    );
+                    assert_eq!(request["system"], INSTRUCTIONS);
+                    json!({"role":"assistant","stop_reason":"end_turn",
+                           "content":[{"type":"text","text":"Menu update"}]})
+                }
+                _ => panic!("unexpected provider URL"),
+            };
+            Ok(Response::new(Body::builder().data(response.to_string())))
+        }
+        let model = Model {
+            agent: Agent::config_builder().middleware(intercept).build().into(),
+            key: "test-key".into(),
+            name: "test-model".into(),
+        };
+        assert_eq!(openai(&model, &example()).unwrap(), "Updated menu");
+        assert_eq!(claude(&model, &example()).unwrap(), "Menu update");
+    }
+
+    #[test]
+    fn no_partial_draft_for_refusals_or_malformed_blocks() {
+        let partial = json!({"type":"output_text","text":"Partial"});
+        for invalid in [json!({"type":"refusal"}), json!({"type":"output_text"})] {
+            assert!(text_blocks(&json!([partial, invalid]), "output_text").is_err());
+        }
+        let refused =
+            json!({"stop_reason":"refusal", "content":[{"type":"text","text":"Partial"}]});
+        assert!(claude_text(&refused).is_err());
+    }
+
+    #[test]
+    fn budget_checks_use_utf8_bytes_and_run_before_drafting() {
+        let oversized = Contact {
+            detail: "é".repeat(4096),
+            ..example()
+        };
+        let error = check_budget(&[example(), oversized]).unwrap_err();
+        assert!(error.to_string().contains("contact 2"));
+        let content = json!([{"type":"text","text":"é".repeat(2049)}]);
+        assert!(text_blocks(&content, "text").is_err());
     }
 }

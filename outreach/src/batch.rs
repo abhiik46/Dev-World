@@ -2,13 +2,13 @@
 
 use std::{
     collections::HashSet,
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    fs::File,
+    io::{self, Read, Write},
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     Channel, Contact, Draft, delivery, now_ms,
@@ -47,6 +47,21 @@ pub fn check_window(channel: Channel, inbound: Option<u64>, now_ms: i64) -> Resu
     Ok(())
 }
 
+// Reject terminal escapes, cursor rewrites and hidden direction overrides in reviewed copy.
+pub fn safe_text(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\t' => {}
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => return false,
+            _ if c.is_control() => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn validate_drafts(drafts: &[Draft]) -> Result<()> {
     let now = now_ms()?;
     let mut seen = HashSet::new();
@@ -60,10 +75,7 @@ fn validate_drafts(drafts: &[Draft]) -> Result<()> {
             .and_then(|()| check_window(draft.channel, draft.last_inbound_unix, now))
             .with_context(|| format!("draft {}", index + 1))?;
         ensure!(
-            !draft
-                .body
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+            safe_text(&draft.body) && safe_text(&draft.to) && safe_text(&draft.subject),
             "draft {} contains control characters",
             index + 1
         );
@@ -92,6 +104,21 @@ pub fn compose(path: &Path, out: &Path, writer: Writer) -> Result<()> {
             "duplicate recipient at row {}",
             index + 1
         );
+        ensure!(
+            [
+                &contact.name,
+                &contact.to,
+                &contact.subject,
+                &contact.detail,
+                &contact.ask,
+                &contact.sender
+            ]
+            .iter()
+            .all(|s| safe_text(s))
+                && !contact.name.contains(char::is_control),
+            "contact {} contains unsafe control characters",
+            index + 1
+        );
         delivery::validate_headers(contact.channel, &contact.to, &contact.subject)
             .and_then(|()| check_window(contact.channel, contact.last_inbound_unix, now))
             .with_context(|| format!("contact {}", index + 1))?;
@@ -112,24 +139,33 @@ pub fn compose(path: &Path, out: &Path, writer: Writer) -> Result<()> {
     }
     let drafts = writer::compose(writer, contacts)?;
     validate_drafts(&drafts)?;
-    let bytes = serde_json::to_vec_pretty(&drafts)?;
-    ensure!(
-        bytes.len() <= MAX_BYTES,
-        "drafts exceed 1 MiB. Split the batch"
-    );
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .write(true)
-        .create_new(true)
-        .open(out)
-        .with_context(|| format!("create {}", out.display()))?
-        .write_all(&bytes)?;
-    println!(
+    save(out, &drafts)?;
+    writeln!(
+        io::stdout(),
         "Wrote {} draft(s) to {}. Review before sending.",
         drafts.len(),
         out.display()
+    )?;
+    Ok(())
+}
+
+// Publish a complete file in one step. A concurrent editor or another run wins
+// if it already created the destination. No partially written batch is visible.
+pub fn save(path: &Path, rows: &[impl Serialize]) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(rows)?;
+    ensure!(
+        bytes.len() <= MAX_BYTES,
+        "output exceeds 1 MiB. Split the batch"
     );
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create private file in {}", dir.display()))?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)
+        .with_context(|| format!("save new file {}", path.display()))?;
     Ok(())
 }
