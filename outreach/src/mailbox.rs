@@ -1,6 +1,7 @@
 //! Read-only IMAP for reply suggestions. Neither the mailbox nor message flags are changed.
 
 use std::{
+    collections::HashMap,
     env,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -33,7 +34,16 @@ impl imap::Authenticator for OAuth<'_> {
     }
 }
 
-pub fn inbox() -> Result<Vec<Event>> {
+// IMAP UIDs identify immutable message bodies only within a UIDVALIDITY epoch.
+// Keep at most the current page of parsed text in RAM, never raw MIME or attachments.
+#[derive(Default)]
+pub struct Page {
+    validity: Option<u32>,
+    entries: HashMap<u32, Option<Event>>,
+    overflow: bool,
+}
+
+pub fn inbox(page: &mut Page) -> Result<Vec<Event>> {
     let host = setting("IMAP_HOST", Some("imap.gmail.com"))?;
     let port = setting("IMAP_PORT", Some("993"))?
         .parse::<u16>()
@@ -94,7 +104,7 @@ pub fn inbox() -> Result<Vec<Event>> {
         client.login(&user, secret)
     }
     .map_err(|_| anyhow!("IMAP login failed. Check access, username and credentials"))?;
-    let result = unread(&mut session, &user, sender.as_deref());
+    let result = unread(&mut session, &user, sender.as_deref(), page);
     let _ = session.logout();
     result.map_err(|_| anyhow!("IMAP read failed. Check INBOX access and connectivity"))
 }
@@ -110,34 +120,54 @@ fn unread<T: Read + Write>(
     session: &mut imap::Session<T>,
     user: &str,
     sender: Option<&str>,
+    page: &mut Page,
 ) -> imap::Result<Vec<Event>> {
-    session.examine("INBOX")?;
+    let validity = session.examine("INBOX")?.uid_validity;
+    if validity.is_none() || page.validity != validity {
+        page.entries.clear();
+        page.validity = validity;
+    }
+    // Recheck flags on every poll, even for cached messages.
     let mut uids: Vec<_> = session
         .uid_search(format!("UNSEEN UNDELETED SMALLER {}", MAX_MAIL + 1))?
         .into_iter()
         .collect();
     uids.sort_unstable_by(|a, b| b.cmp(a));
+    if uids.len() > 10 && !page.overflow {
+        eprintln!(
+            "Only the newest 10 of {} matching emails will be checked. Review older mail in your inbox.",
+            uids.len()
+        );
+    }
+    page.overflow = uids.len() > 10;
     uids.truncate(10);
-    if uids.is_empty() {
-        return Ok(vec![]);
+    page.entries.retain(|uid, _| uids.contains(uid));
+    let mut missing: Vec<_> = uids
+        .iter()
+        .copied()
+        .filter(|uid| !page.entries.contains_key(uid))
+        .collect();
+    if !missing.is_empty() {
+        let sizes = session.uid_fetch(uid_set(&missing), "(UID RFC822.SIZE)")?;
+        missing.retain(|uid| {
+            sizes.iter().any(|row| {
+                row.uid == Some(*uid) && row.size.is_some_and(|size| size as usize <= MAX_MAIL)
+            })
+        });
     }
-    // UIDs remain stable if another client expunges a message between commands.
-    let sizes = session.uid_fetch(uid_set(&uids), "(UID RFC822.SIZE)")?;
-    uids.retain(|uid| {
-        sizes.iter().any(|row| {
-            row.uid == Some(*uid) && row.size.is_some_and(|size| size as usize <= MAX_MAIL)
-        })
-    });
-    if uids.is_empty() {
-        return Ok(vec![]);
+    if !missing.is_empty() {
+        let mails = session.uid_fetch(uid_set(&missing), "(UID BODY.PEEK[])")?;
+        for row in mails.iter() {
+            if let (Some(uid), Some(raw)) = (row.uid, row.body())
+                && missing.contains(&uid)
+            {
+                page.entries.insert(uid, parse_event(raw, user, sender));
+            }
+        }
     }
-    let mails = session.uid_fetch(uid_set(&uids), "(UID BODY.PEEK[])")?;
     Ok(uids
-        .into_iter()
-        .filter_map(|uid| {
-            let raw = mails.iter().find(|m| m.uid == Some(uid))?.body()?;
-            parse_event(raw, user, sender)
-        })
+        .iter()
+        .filter_map(|uid| page.entries.get(uid)?.clone())
         .collect())
 }
 
@@ -272,7 +302,8 @@ fn parse_event(raw: &[u8], user: &str, sender: Option<&str>) -> Option<Event> {
     let id = message_id(headers)?;
     let subject = headers.get_first_value("Subject").unwrap_or_default();
     let message = newest_text(&plain_text(&mail)?);
-    if subject.contains(char::is_control)
+    if subject.chars().count() > 200
+        || subject.contains(char::is_control)
         || message.is_empty()
         || message.len() > MAX_TEXT
         || !safe_text(&message)
@@ -374,6 +405,10 @@ mod tests {
     }
 
     fn simulate(responses: &str) -> (Vec<Event>, String) {
+        simulate_page(responses, &mut Page::default())
+    }
+
+    fn simulate_page(responses: &str, page: &mut Page) -> (Vec<Event>, String) {
         struct Script<'a> {
             responses: &'a [u8],
             commands: &'a mut Vec<u8>,
@@ -398,7 +433,7 @@ mod tests {
         });
         client.read_greeting().unwrap();
         let mut session = client.login("me", "test").map_err(|(err, _)| err).unwrap();
-        let events = unread(&mut session, "me@example.org", None).unwrap();
+        let events = unread(&mut session, "me@example.org", None, page).unwrap();
         drop(session);
         (events, String::from_utf8(commands).unwrap())
     }
@@ -429,5 +464,37 @@ mod tests {
         assert!(sent.contains("UID SEARCH UNSEEN"));
         assert!(sent.contains("UID FETCH 6 (UID BODY.PEEK[])"));
         assert!(!sent.contains("STORE") && !sent.contains("EXPUNGE"));
+    }
+
+    #[test]
+    fn polls_reuse_bodies_only_for_unchanged_unread_uids() {
+        let mut page = Page::default();
+        let search = |epoch, ids| {
+            format!(
+                "* OK ready\r\na1 OK login\r\n* OK [UIDVALIDITY {epoch}] valid\r\n\
+             a2 OK read only\r\n* SEARCH{ids}\r\na3 OK search\r\n"
+            )
+        };
+        let fetch = |epoch, text| {
+            let raw = format!("{HEADERS}\r\n{text}");
+            let n = raw.len();
+            format!(
+                "{}* 1 FETCH (UID 6 RFC822.SIZE {n})\r\na4 OK sizes\r\n\
+                     * 1 FETCH (UID 6 BODY[] {{{n}}}\r\n{raw})\r\na5 OK body\r\n",
+                search(epoch, " 6")
+            )
+        };
+
+        let (first, _) = simulate_page(&fetch(7, "Hours?"), &mut page);
+        assert_eq!(first[0].message, "Hours?");
+        let (again, sent) = simulate_page(&search(7, " 6"), &mut page);
+        assert_eq!(again[0].message, "Hours?");
+        assert!(sent.contains("UID SEARCH") && !sent.contains("FETCH"));
+
+        let (changed, sent) = simulate_page(&fetch(8, "Stop"), &mut page);
+        assert_eq!(changed[0].message, "Stop");
+        assert!(sent.contains("BODY.PEEK"));
+        let (read, _) = simulate_page(&search(8, ""), &mut page);
+        assert!(read.is_empty() && page.entries.is_empty());
     }
 }

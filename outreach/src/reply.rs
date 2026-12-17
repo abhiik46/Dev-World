@@ -51,6 +51,7 @@ enum Source {
     Both,
 }
 
+#[derive(Clone)]
 pub struct Event {
     pub channel: Channel,
     pub id: String,
@@ -94,26 +95,36 @@ fn words(text: &str) -> String {
 }
 
 fn opted_out(text: &str) -> bool {
-    let line = words(text.lines().next().unwrap_or_default());
-    matches!(
-        line.trim(),
-        "stop"
-            | "remove me"
-            | "no thanks"
-            | "no thank you"
-            | "opt out"
-            | "unsubscribe"
-            | "stop please"
-            | "unsubscribe me"
-    ) || [
-        " do not contact me ",
-        " don t contact me ",
-        " stop emailing me ",
-        " please unsubscribe ",
-        " remove me from your list ",
-    ]
-    .iter()
-    .any(|p| line.contains(p))
+    // A greeting or signature may surround the request. Quoted history isn't
+    // a new instruction from the sender.
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .any(|line| {
+            let line = words(line);
+            matches!(
+                line.trim(),
+                "stop"
+                    | "remove me"
+                    | "no thanks"
+                    | "no thank you"
+                    | "opt out"
+                    | "unsubscribe"
+                    | "stop please"
+                    | "please stop"
+                    | "unsubscribe me"
+                    | "unsubscribe please"
+                    | "please remove me"
+            ) || [
+                " do not contact me ",
+                " don t contact me ",
+                " stop contacting me ",
+                " stop emailing me ",
+                " please unsubscribe ",
+                " remove me from your list ",
+            ]
+            .iter()
+            .any(|p| line.contains(p))
+        })
 }
 
 impl Guide {
@@ -160,6 +171,12 @@ impl Guide {
         if [
             " human ",
             " real person ",
+            " speak with a person ",
+            " speak to a person ",
+            " talk to a person ",
+            " live agent ",
+            " speak to an agent ",
+            " talk to an agent ",
             " refund ",
             " password ",
             " complaint ",
@@ -229,13 +246,19 @@ impl Event {
     }
 }
 
+// Only remember final decisions that aren't already in the ledger.
+// A temporarily blocked message must be reconsidered after manual recovery.
+type Holds = HashSet<(String, String)>;
+
 fn plan(
     events: &[Event],
     guide: &Guide,
     writer: Writer,
     ledger: &Ledger,
     confirm: bool,
+    holds: &mut Holds,
 ) -> Result<Vec<Draft>> {
+    let previous = std::mem::take(holds);
     // Process all opt-outs first. A later row can withdraw permission for an
     // earlier question, even if a previous attempt still needs reconciliation.
     let mut stopped = HashSet::new();
@@ -243,8 +266,9 @@ fn plan(
         if opted_out(&event.message) || opted_out(&event.subject) {
             stopped.insert(event.to.to_lowercase());
             if confirm {
-                ledger.suppress(event.channel, &event.to)?;
-                writeln!(io::stdout(), "Opt-out recorded.")?;
+                if ledger.suppress(event.channel, &event.to)? {
+                    writeln!(io::stdout(), "Opt-out recorded.")?;
+                }
             } else {
                 writeln!(io::stdout(), "Preview only. Would record opt-out.")?;
             }
@@ -252,7 +276,16 @@ fn plan(
     }
 
     let mut drafts = Vec::new();
+    let mut seen = HashSet::new();
     for event in events {
+        if !seen.insert((&event.to, &event.id)) {
+            continue;
+        }
+        let key = (event.to.clone(), event.id.clone());
+        if previous.contains(&key) {
+            holds.insert(key);
+            continue;
+        }
         let mut draft = event.envelope();
         if stopped.contains(&event.to.to_lowercase())
             || !batch::safe_text(&draft.to)
@@ -269,7 +302,10 @@ fn plan(
                 delivery::validate(&draft)?;
                 drafts.push(draft);
             }
-            _ => writeln!(io::stdout(), "Held for human review in the source inbox.")?,
+            _ => {
+                holds.insert(key);
+                writeln!(io::stdout(), "Held for human review in the source inbox.")?;
+            }
         }
     }
     Ok(drafts)
@@ -278,31 +314,27 @@ fn plan(
 pub fn run(options: Options) -> Result<()> {
     let guide = Guide::load(&options.brain.rules, options.brain.writer)?;
     let mut ledger = Ledger::local()?;
-    let mut previous = HashSet::new();
+    let mut holds = Holds::new();
+    let mut mail = mailbox::Page::default();
     loop {
-        let mut events = match options.source {
+        let events = match options.source {
             Source::Instagram => Instagram::from_env()?.incoming()?,
-            Source::Mail => mailbox::inbox()?,
+            Source::Mail => mailbox::inbox(&mut mail)?,
             Source::Both => {
                 let mut events = Instagram::from_env()?.incoming()?;
-                events.extend(mailbox::inbox()?);
+                events.extend(mailbox::inbox(&mut mail)?);
                 events
             }
         };
-        // Remember just the last page, including holds, to avoid repeated AI calls.
-        let mut current = HashSet::new();
-        events.retain(|event| {
-            let key = (event.to.clone(), event.id.clone());
-            let unseen = !previous.contains(&key);
-            current.insert(key) && unseen
-        });
         let drafts = plan(
             &events,
             &guide,
             options.brain.writer,
             &ledger,
             options.confirm,
+            &mut holds,
         )?;
+        drop(events);
         if !drafts.is_empty() {
             run_batch(&mut ledger, &drafts, &options.limits, options.confirm, None)?;
         } else if options.poll_secs.is_none() {
@@ -311,7 +343,7 @@ pub fn run(options: Options) -> Result<()> {
         let Some(seconds) = options.poll_secs else {
             return Ok(());
         };
-        previous = current;
+        drop(drafts);
         thread::sleep(Duration::from_secs(seconds));
     }
 }
@@ -338,7 +370,14 @@ mod tests {
     #[test]
     fn routes_only_clear_requests() {
         let guide = guide();
-        for msg in ["No thanks!\nJo", "STOP", "Please unsubscribe me."] {
+        for msg in [
+            "No thanks!\nJo",
+            "STOP",
+            "Please unsubscribe me.",
+            "Hi Jo,\nNo thanks.\nOpening hours?",
+            "Hi,\r\nPlease do not contact me about opening hours.",
+            "  Hi,\n\n Please stop contacting me.\n Regards",
+        ] {
             assert_eq!(
                 guide.decide(msg, Writer::Template).unwrap(),
                 Decision::OptOut
@@ -350,6 +389,7 @@ mod tests {
             "Opening hours, can a human help?",
             "Opening hours for a refund?",
             "reopening hours",
+            "I want to speak with a person about opening hours.",
         ] {
             assert_eq!(guide.decide(msg, Writer::Template).unwrap(), Decision::Hold);
         }
@@ -365,18 +405,69 @@ mod tests {
     fn preview_and_opt_out_precede_model_and_delivery() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let ledger = Ledger::open(temp.path())?;
-        let events = [email("Opening hours?"), email("Unsubscribe")];
+        let events = [
+            email("Opening hours?"),
+            email("Hi Jo,\nUnsubscribe\nThank you."),
+        ];
         let guide = guide();
-        let drafts = plan(&events[..1], &guide, Writer::Template, &ledger, false)?;
+        let mut holds = Holds::new();
+        let drafts = plan(
+            &events[..1],
+            &guide,
+            Writer::Template,
+            &ledger,
+            false,
+            &mut holds,
+        )?;
         assert_eq!(
             drafts[0].reply_id.as_deref(),
             Some("<question@example.org>")
         );
         assert_eq!(drafts[0].subject, "Re: Schedule");
-        assert!(plan(&events, &guide, Writer::Openai, &ledger, false)?.is_empty());
+        assert!(plan(&events, &guide, Writer::Openai, &ledger, false, &mut holds)?.is_empty());
         assert!(ledger.skip_reason(&drafts[0])?.is_none());
-        assert!(plan(&events, &guide, Writer::Openai, &ledger, true)?.is_empty());
+        assert!(plan(&events, &guide, Writer::Openai, &ledger, true, &mut holds)?.is_empty());
         assert!(ledger.skip_reason(&drafts[0])?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn poll_rechecks_pending_messages_after_release() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut ledger = Ledger::open(temp.path())?;
+        let limits = Limits {
+            interval_secs: 1,
+            daily_limit: 10,
+        };
+        let event = email("What are your opening hours?");
+        let crate::Slot::Reserved(attempt) = ledger.reserve(&event.envelope(), &limits)? else {
+            panic!("expected reservation")
+        };
+        let id = attempt.id;
+        drop(attempt);
+        let mut holds = Holds::new();
+        let guide = guide();
+        let events = [event, email("Opening hours?")];
+        let mut poll = || plan(&events, &guide, Writer::Template, &ledger, true, &mut holds);
+        assert!(poll()?.is_empty());
+        ledger.release(id)?;
+        assert_eq!(poll()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn poll_holds_only_while_the_message_is_on_the_page() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ledger = Ledger::open(temp.path())?;
+        let mut holds = Holds::new();
+        let guide = guide();
+        let events = [email("Can you help me?")];
+        plan(&events, &guide, Writer::Template, &ledger, true, &mut holds)?;
+        assert_eq!(holds.len(), 1);
+        plan(&events, &guide, Writer::Template, &ledger, true, &mut holds)?;
+        assert_eq!(holds.len(), 1);
+        plan(&[], &guide, Writer::Template, &ledger, true, &mut holds)?;
+        assert!(holds.is_empty());
         Ok(())
     }
 }

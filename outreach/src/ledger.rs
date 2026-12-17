@@ -173,12 +173,12 @@ impl Ledger {
         )?)
     }
 
-    pub fn suppress(&self, channel: Channel, to: &str) -> Result<()> {
-        self.db.execute(
+    pub fn suppress(&self, channel: Channel, to: &str) -> Result<bool> {
+        let inserted = self.db.execute(
             "INSERT OR IGNORE INTO suppressed VALUES (?)",
             [recipient(channel, to)],
         )?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     pub fn skip_reason(&self, draft: &Draft) -> Result<Option<String>> {
@@ -400,7 +400,9 @@ mod tests {
             assert!(two.release(1).is_err());
             assert!(two.confirm_sent(1).is_err());
             assert!(two.reserve(&other, &LIMITS).is_err());
-            two.suppress(Channel::Email, "other@example.org")
+            assert!(two.suppress(Channel::Email, "other@example.org")?);
+            assert!(!two.suppress(Channel::Email, "Other@example.org")?);
+            Ok(())
         })?;
         send_one(&mut two, &LIMITS, &email("lee@example.org"), |_| {
             panic!("duplicate")
